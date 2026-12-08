@@ -7,7 +7,7 @@ services:
       APP_PORT: 3000
 
   connector:
-    image: python:3.12-slim-bookworm
+    image: python:3.12-slim-trixie
     restart: unless-stopped
     init: true
     stop_grace_period: 30s

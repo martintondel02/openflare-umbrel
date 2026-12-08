@@ -30,7 +30,7 @@ connector container includes the `host-gateway` host mapping for this.
 
 ## How it runs
 
-The Umbrel app uses the public `python:3.12-slim-bookworm` image and mounts
+The Umbrel app uses the public `python:3.12-slim-trixie` image and mounts
 this repository's `connector.py`. On first start it downloads the pinned,
 signed `openflared-linux-<arch>-0.5.0` artifact from
 `https://get.openflare.no/downloads/` and verifies its SHA-256 before running it.
