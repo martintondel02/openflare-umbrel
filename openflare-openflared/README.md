@@ -28,6 +28,12 @@ Resource targets are configured in the Openflare panel. For services running on
 the same Umbrel, use `host.docker.internal:<port>` as the target host. The
 connector container includes the `host-gateway` host mapping for this.
 
-## Image
+## How it runs
 
-`ghcr.io/martintondel02/openflared-umbrel:0.5.0`
+The Umbrel app uses the public `python:3.12-slim-bookworm` image and mounts
+this repository's `connector.py`. On first start it downloads the pinned,
+signed `openflared-linux-<arch>-0.5.0` artifact from
+`https://get.openflare.no/downloads/` and verifies its SHA-256 before running it.
+
+No custom registry image is required. The container opens no inbound ports and
+does not receive the Docker socket.
