@@ -20,5 +20,5 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       - PORT=3000
-      - OPENFLARE_VERSION=0.5.0
+      - OPENFLARE_VERSION=0.6.1
       - PYTHONUNBUFFERED=1
