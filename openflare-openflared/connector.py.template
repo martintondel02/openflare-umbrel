@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Umbrel setup/status UI and supervisor for openflared.
 
+Shipped in the Umbrel community app store as `connector.py.template`; umbrelOS
+renders it to `connector.py` in the app data directory with envsubst on install,
+start and update, and `docker-compose.yml` bind-mounts that absolute path.
+Because of the envsubst step this file must not contain any shell-style
+variable-reference sequence (dollar sign followed by a name or brace).
+
 The container is intentionally boring: a browser setup form enrolls the
 connector once, then this process supervises `openflared run` and
 `openflared tunnel`. No inbound ports, Docker socket or privileged operations
@@ -25,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DATA = Path(os.environ.get("OPENFLARE_DATA_DIR", "/data"))
-APP_VERSION = os.environ.get("OPENFLARE_VERSION", "0.5.0")
+APP_VERSION = os.environ.get("OPENFLARE_VERSION", "0.6.1")
 GET_BASE = os.environ.get("OPENFLARE_GET_BASE", "https://get.openflare.no").rstrip("/")
 BIN = Path(os.environ.get("OPENFLARE_BIN", str(DATA / "openflared")))
 STATE_DIR = DATA
@@ -35,12 +41,26 @@ LOG = DATA / "connector.log"
 PORT = int(os.environ.get("PORT", "3000"))
 VERSION_TIMEOUT = 10
 ENROLL_TIMEOUT = 90
-EDGE_RE = re.compile(r"^[A-Za-z0-9._-]+:\d{1,5}$")
+LOG_LIMIT_BYTES = 256 * 1024
+LOG_TAIL_BYTES = 16 * 1024
+MAX_BACKOFF_SECONDS = 30
+EDGE_RE = re.compile(r"^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+):(\d{1,5})$")
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{4,200}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# sha256 of the SHA256SUMS-<version> manifest published on get.openflare.no.
+# Pinning the manifest makes tampering with both the binary and its checksums
+# detectable even if the download origin is compromised.
+PINNED_SUMS_SHA256 = {
+    "0.6.1": "43471f7c93e63780b8e6e68f54417d8ed9211bf013c4998e4db4ca8760cd4946",
+}
 
 
 def clean(value: str, limit: int = 200) -> str:
     return str(value or "").strip()[:limit]
+
+
+def strip_ansi(value: str) -> str:
+    return ANSI_RE.sub("", value)
 
 
 def valid_panel(value: str) -> bool:
@@ -49,6 +69,14 @@ def valid_panel(value: str) -> bool:
     except ValueError:
         return False
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def valid_edge(value: str) -> bool:
+    match = EDGE_RE.fullmatch(value)
+    if not match:
+        return False
+    port = int(match.group(2))
+    return 0 < port < 65536
 
 
 def binary_arch() -> str:
@@ -70,40 +98,42 @@ def ensure_binary() -> None:
     name = f"openflared-linux-{arch}-{APP_VERSION}"
     base = f"{GET_BASE}/downloads"
     target = DATA / "openflared.new"
-    try:
-        with urllib.request.urlopen(f"{base}/{name}", timeout=60) as response:
-            data = response.read()
-        sums = urllib.request.urlopen(f"{base}/SHA256SUMS-{APP_VERSION}", timeout=30).read().decode()
-        expected = None
-        for line in sums.splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[1] == name:
-                expected = parts[0]
-                break
-        if not expected:
-            raise RuntimeError(f"no checksum for {name}")
-        actual = hashlib.sha256(data).hexdigest()
-        if actual != expected:
-            raise RuntimeError("connector checksum did not match")
-        target.write_bytes(data)
-        target.chmod(0o755)
-        target.replace(BIN)
-        marker.write_text(APP_VERSION)
-        marker.chmod(0o600)
-        print(f"downloaded {name}", flush=True)
-    except Exception as error:
-        print(f"connector binary unavailable: {error}", flush=True)
-        if not BIN.is_file():
-            raise
+    with urllib.request.urlopen(f"{base}/{name}", timeout=60) as response:
+        data = response.read()
+    sums_bytes = urllib.request.urlopen(f"{base}/SHA256SUMS-{APP_VERSION}", timeout=30).read()
+    pinned = PINNED_SUMS_SHA256.get(APP_VERSION)
+    if pinned and hashlib.sha256(sums_bytes).hexdigest() != pinned:
+        raise RuntimeError("checksum manifest did not match the pinned release")
+    expected = None
+    for line in sums_bytes.decode(errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == name:
+            expected = parts[0]
+            break
+    if not expected:
+        raise RuntimeError(f"no checksum for {name}")
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise RuntimeError("connector checksum did not match")
+    target.write_bytes(data)
+    target.chmod(0o755)
+    target.replace(BIN)
+    marker.write_text(APP_VERSION)
+    marker.chmod(0o600)
+    print(f"downloaded {name}", flush=True)
 
 
 class Manager:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.processes: dict[str, subprocess.Popen] = {}
+        self.started_at: dict[str, float] = {}
+        self.next_start: dict[str, float] = {}
+        self.failures: dict[str, int] = {}
         self.stop_event = threading.Event()
         self.supervisor: threading.Thread | None = None
         self.version = ""
+        self.binary_error = ""
 
     def configured(self) -> bool:
         return CONFIG.is_file() and META.is_file()
@@ -127,6 +157,16 @@ class Manager:
         except OSError:
             pass
 
+    def ensure_binary(self) -> bool:
+        try:
+            ensure_binary()
+            self.binary_error = ""
+            return True
+        except Exception as error:
+            self.binary_error = clean(strip_ansi(str(error)), 300)
+            print(f"startup binary setup failed: {self.binary_error}", flush=True)
+            return False
+
     def start(self) -> None:
         with self.lock:
             if not self.configured():
@@ -134,12 +174,13 @@ class Manager:
             if self.supervisor and self.supervisor.is_alive():
                 return
             self.stop_event.clear()
-            self.supervisor = threading.Thread(target=self._supervise, daemon=True)
+            self.supervisor = threading.Thread(target=self._supervise, name="supervisor", daemon=True)
             self.supervisor.start()
 
     def _supervise(self) -> None:
         while not self.stop_event.is_set():
             try:
+                self.trim_log()
                 if self.configured():
                     meta = self.metadata()
                     edge = clean(meta.get("edge", ""))
@@ -152,14 +193,27 @@ class Manager:
 
     def _ensure(self, name: str, argv: list[str]) -> None:
         process = self.processes.get(name)
-        if process and process.poll() is None:
+        now = time.monotonic()
+        if process is not None and process.poll() is None:
+            return
+        if process is not None:
+            # The child exited. Restart quickly once, then back off up to 30s so a
+            # broken tunnel cannot spin forever and flood the log/CPU. Removing the
+            # dead process here makes the next supervisor passes wait for next_start.
+            runtime = now - self.started_at.get(name, now)
+            self.failures[name] = 0 if runtime > 60 else self.failures.get(name, 0) + 1
+            delay = min(MAX_BACKOFF_SECONDS, 2 ** min(self.failures[name], 4))
+            self.next_start[name] = now + delay
+            self.processes.pop(name, None)
+            return
+        if now < self.next_start.get(name, 0):
             return
         LOG.touch(mode=0o600, exist_ok=True)
         log = open(LOG, "ab", buffering=0)
         env = os.environ.copy()
         env.setdefault("RUST_LOG", "info")
         try:
-            self.processes[name] = subprocess.Popen(
+            process = subprocess.Popen(
                 argv,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -167,14 +221,33 @@ class Manager:
                 env=env,
                 start_new_session=True,
             )
-            print(f"supervisor: started {name} pid={self.processes[name].pid}", flush=True)
+            self.processes[name] = process
+            self.started_at[name] = now
+            self.next_start.pop(name, None)
+            print(f"supervisor: started {name} pid={process.pid}", flush=True)
         except OSError as error:
             log.write(f"{name} failed to start: {error}\n".encode())
             log.close()
+            self.next_start[name] = now + MAX_BACKOFF_SECONDS
+
+    def trim_log(self) -> None:
+        try:
+            if LOG.stat().st_size <= LOG_LIMIT_BYTES:
+                return
+            with LOG.open("rb") as handle:
+                handle.seek(-LOG_LIMIT_BYTES, os.SEEK_END)
+                data = handle.read()
+            lines = data.splitlines(keepends=True)[1:]
+            LOG.write_bytes(b"".join(lines[-200:]))
+        except OSError:
+            pass
 
     def stop(self) -> None:
+        self.stop_event.set()
+        supervisor = self.supervisor
+        if supervisor and supervisor.is_alive() and supervisor is not threading.current_thread():
+            supervisor.join(timeout=6)
         with self.lock:
-            self.stop_event.set()
             for name, process in list(self.processes.items()):
                 if process.poll() is None:
                     try:
@@ -187,6 +260,9 @@ class Manager:
                     process.kill()
                 print(f"supervisor: stopped {name}", flush=True)
             self.processes.clear()
+            self.started_at.clear()
+            self.next_start.clear()
+            self.failures.clear()
             self.supervisor = None
 
     def reset(self) -> None:
@@ -197,20 +273,20 @@ class Manager:
             except FileNotFoundError:
                 pass
 
-    def enroll(self, panel: str, edge: str, token: str, name: str) -> None:
+    def enroll(self, panel: str, edge: str, token: str) -> None:
         panel = clean(panel, 300).rstrip("/")
         edge = clean(edge, 300)
         token = clean(token, 300)
-        name = clean(name, 100) or "umbrel"
+        name = "umbrel"
         if not valid_panel(panel):
             raise ValueError("Enter a valid http:// or https:// panel URL.")
-        if not EDGE_RE.fullmatch(edge):
+        if not valid_edge(edge):
             raise ValueError("Enter the edge endpoint as host:port, for example edge.example.com:8444.")
         if not TOKEN_RE.fullmatch(token):
             raise ValueError("Enter the one-time enrollment token from the panel.")
-        if not name:
-            raise ValueError("Enter a server name.")
         self.ensure_dir()
+        if not BIN.is_file() and not self.ensure_binary():
+            raise ValueError(f"Connector binary is not available yet: {self.binary_error or 'download failed'}")
         args = [BIN, "enroll", "--panel", panel, "--token", token, "--name", name, "--state-dir", str(STATE_DIR)]
         try:
             result = subprocess.run(
@@ -223,8 +299,14 @@ class Manager:
             )
         except subprocess.TimeoutExpired as error:
             raise ValueError("Enrollment timed out. Check the panel URL and network access.") from error
+        except OSError as error:
+            raise ValueError(f"Connector binary could not run: {clean(str(error), 200)}") from error
+        detail = clean(strip_ansi(" ".join((result.stdout or "").split())), 300)
         if result.returncode != 0 or not CONFIG.is_file():
-            raise ValueError("Enrollment failed. Check the panel URL, edge endpoint and enrollment token.")
+            self.append_log(f"enroll failed ({result.returncode}): {detail or 'no output'}\n")
+            if not detail:
+                detail = "no error output from the connector"
+            raise ValueError(f"Enrollment failed: {detail}")
         config = self.config()
         META.write_text(
             json.dumps(
@@ -244,6 +326,14 @@ class Manager:
             pass
         self.start()
 
+    def append_log(self, line: str) -> None:
+        try:
+            LOG.touch(mode=0o600, exist_ok=True)
+            with LOG.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
     def status(self) -> dict:
         config = self.config()
         meta = self.metadata()
@@ -259,16 +349,23 @@ class Manager:
                 "run_running": bool(run and run.poll() is None),
                 "tunnel_running": bool(tunnel and tunnel.poll() is None),
                 "version": self.version,
+                "binary_ready": BIN.is_file() and os.access(BIN, os.X_OK),
+                "binary_error": self.binary_error,
                 "logs": self.logs(),
             }
         return status
 
     def logs(self, limit: int = 12) -> list[str]:
         try:
-            lines = LOG.read_text(errors="replace").splitlines()
+            with LOG.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - LOG_TAIL_BYTES))
+                text = handle.read().decode(errors="replace")
         except OSError:
             return []
-        return [line[-300:] for line in lines[-limit:]]
+        text = strip_ansi(text)
+        return [line[-300:] for line in text.splitlines()[-limit:]]
 
     def read_version(self) -> str:
         if self.version:
@@ -276,7 +373,7 @@ class Manager:
         try:
             result = subprocess.run([BIN, "--version"], capture_output=True, text=True, timeout=VERSION_TIMEOUT)
             if result.returncode == 0:
-                self.version = result.stdout.strip()
+                self.version = strip_ansi(result.stdout).strip()
         except Exception:
             pass
         return self.version
@@ -297,8 +394,8 @@ def page() -> str:
           <dt>Panel</dt><dd>{html.escape(status.get('panel_url') or '—')}</dd>
           <dt>Edge</dt><dd>{html.escape(status.get('edge') or '—')}</dd>
           <dt>Server</dt><dd>{html.escape(status.get('server_name') or '—')}</dd>
-          <dt>Heartbeat</dt><dd>{'running' if status.get('run_running') else 'stopped'}</dd>
-          <dt>Tunnel</dt><dd>{'running' if status.get('tunnel_running') else 'stopped'}</dd>
+          <dt>Heartbeat</dt><dd id="heartbeat">{'running' if status.get('run_running') else 'stopped'}</dd>
+          <dt>Tunnel</dt><dd id="tunnel">{'running' if status.get('tunnel_running') else 'stopped'}</dd>
           <dt>Version</dt><dd>{version}</dd>
         </dl>
         <div class="actions">
@@ -306,38 +403,58 @@ def page() -> str:
           <button id="reconfigure" type="button" class="secondary">Reconfigure</button>
         </div>
         <h2>Recent connector log</h2>
-        <pre>{html.escape(chr(10).join(status.get('logs') or ['No log output yet.']))}</pre>
+        <pre id="logs">{html.escape(chr(10).join(status.get('logs') or ['No log output yet.']))}</pre>
         """
     else:
+        warning = ""
+        if not status.get("binary_ready"):
+            reason = status.get("binary_error") or "the connector binary has not been downloaded yet"
+            warning = f'<p id="binary-warning" class="error" role="alert">Connector binary not ready: {html.escape(reason)}. It is fetched from the Openflare download site on each start; check the Umbrel internet connection and restart the app.</p>'
         body = f"""
         <p class="lead">Connect this Umbrel to your Openflare panel. In the panel open <strong>Servers → Add server</strong>, then paste the panel URL, edge endpoint and one-time enrollment token here.</p>
+        {warning}
         <form id="enroll">
           <label>Panel URL<input name="panel" type="url" placeholder="https://panel.example.com" required autocomplete="off"></label>
           <label>Edge endpoint<input name="edge" type="text" placeholder="edge.example.com:8444" required autocomplete="off"></label>
           <label>Enrollment token<input name="token" type="password" placeholder="ofe_..." required autocomplete="off"></label>
-          <label>Server name<input name="name" type="text" placeholder="umbrel" autocomplete="off"></label>
           <button type="submit">Connect Umbrel</button>
           <p id="error" class="error" role="alert"></p>
         </form>
         """
     script = r"""
-    async function refresh(){
-      const r=await fetch('/api/status'); const s=await r.json();
-      if(s.configured){/* setup done; reload once */}
+    async function post(path, body){
+      const headers = body ? {'content-type':'application/json'} : {};
+      const response = await fetch(path, {method:'POST', headers, body: body ? JSON.stringify(body) : undefined});
+      const payload = await response.json().catch(()=>({}));
+      if(!response.ok) throw new Error(payload.error || 'Request failed');
+      return payload;
     }
     const enroll=document.getElementById('enroll');
     if(enroll){enroll.addEventListener('submit',async e=>{
       e.preventDefault(); const f=new FormData(enroll); const err=document.getElementById('error');
       err.textContent='Connecting…'; const button=enroll.querySelector('button[type=submit]'); button.disabled=true;
       try{
-        const r=await fetch('/api/enroll',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(Object.fromEntries(f))});
-        const j=await r.json(); if(!r.ok) throw new Error(j.error||'Enrollment failed'); location.reload();
+        await post('/api/enroll', Object.fromEntries(f));
+        location.reload();
       }catch(error){err.textContent=error.message;}finally{button.disabled=false;}
     });}
     const reconfigure=document.getElementById('reconfigure');
-    if(reconfigure){reconfigure.addEventListener('click',async()=>{if(!confirm('Clear this enrollment and show the setup form again?'))return; await fetch('/api/reset',{method:'POST'}); location.reload();});}
+    if(reconfigure){reconfigure.addEventListener('click',async()=>{if(!confirm('Clear this enrollment and show the setup form again?'))return; await post('/api/reset'); location.reload();});}
     const restart=document.getElementById('restart');
-    if(restart){restart.addEventListener('click',async()=>{await fetch('/api/restart',{method:'POST'}); location.reload();});}
+    if(restart){restart.addEventListener('click',async()=>{await post('/api/restart'); location.reload();});}
+    const heartbeat=document.getElementById('heartbeat');
+    const tunnel=document.getElementById('tunnel');
+    const logs=document.getElementById('logs');
+    if(heartbeat && tunnel && logs){
+      setInterval(async()=>{
+        try{
+          const response=await fetch('/api/status',{cache:'no-store'}); if(!response.ok) return; const s=await response.json();
+          heartbeat.textContent=s.run_running?'running':'stopped';
+          tunnel.textContent=s.tunnel_running?'running':'stopped';
+          logs.textContent=(s.logs&&s.logs.length?s.logs:['No log output yet.']).join('\n');
+        }catch(error){}
+      }, 5000);
+    }
     """
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Openflare Connector</title>
 <style>
@@ -365,6 +482,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -373,9 +491,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/html; charset=utf-8")
         self.send_header("cache-control", "no-store")
+        self.send_header("x-content-type-options", "nosniff")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def same_origin(self) -> bool:
+        origin = self.headers.get("origin", "")
+        if not origin:
+            return True
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except ValueError:
+            return False
+        return bool(parsed.netloc) and parsed.netloc == self.headers.get("host", "")
 
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
@@ -397,6 +526,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
+        if not self.same_origin():
+            self.send_json(403, {"error": "cross-origin request rejected"})
+            return
         if path == "/api/reset":
             MANAGER.reset()
             self.send_json(200, {"ok": True})
@@ -408,6 +540,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path != "/api/enroll":
             self.send_json(404, {"error": "not found"})
+            return
+        content_type = self.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            self.send_json(415, {"error": "expected application/json"})
             return
         try:
             length = int(self.headers.get("content-length", "0"))
@@ -422,7 +558,6 @@ class Handler(BaseHTTPRequestHandler):
                 str(body.get("panel", "")),
                 str(body.get("edge", "")),
                 str(body.get("token", "")),
-                str(body.get("name", "")),
             )
         except ValueError as error:
             self.send_json(400, {"error": str(error)})
@@ -436,23 +571,27 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     MANAGER.ensure_dir()
-    try:
-        ensure_binary()
-    except Exception as error:
-        print(f"startup binary setup failed: {error}", flush=True)
+    MANAGER.ensure_binary()
     MANAGER.read_version()
     MANAGER.start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     server.daemon_threads = True
+    serve_thread = threading.Thread(target=server.serve_forever, name="http", daemon=True)
+    serve_thread.start()
+    stop = threading.Event()
 
-    def shutdown(*_):
-        MANAGER.stop()
-        server.shutdown()
+    def shutdown(*_) -> None:
+        stop.set()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     print(f"openflare-umbrel listening on :{PORT}", flush=True)
-    server.serve_forever()
+    while not stop.wait(1):
+        pass
+    print("openflare-umbrel shutting down", flush=True)
+    server.shutdown()
+    server.server_close()
+    MANAGER.stop()
 
 
 if __name__ == "__main__":

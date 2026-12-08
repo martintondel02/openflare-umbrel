@@ -1,0 +1,84 @@
+name: Validate app store package
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      APP_PROXY_HOSTNAME: openflare-openflared.local
+      APP_PROXY_PORT: "3047"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helpers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gettext
+
+      - name: Validate store and app manifests
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import re
+          import yaml
+
+          store = yaml.safe_load(open("umbrel-app-store.yml"))
+          assert store.get("id") == "openflare", store
+          manifest = yaml.safe_load(open("openflare-openflared/umbrel-app.yml"))
+          assert manifest["id"] == "openflare-openflared", manifest["id"]
+          assert manifest["id"].startswith(store["id"] + "-"), "app id must start with the store id"
+          assert re.fullmatch(r"\d+(\.\d+)*", str(manifest["manifestVersion"])), manifest["manifestVersion"]
+          assert re.fullmatch(r"\d+", str(manifest["port"])), manifest["port"]
+          assert re.fullmatch(r"[a-z][a-z0-9-]*", str(manifest["category"])), manifest["category"]
+          assert isinstance(manifest.get("dependencies"), list)
+          print("manifests ok:", manifest["id"], manifest["version"])
+          PY
+
+      - name: Check connector template
+        run: |
+          set -eu
+          template=openflare-openflared/connector.py.template
+          if grep -nE '\$[A-Za-z_{]' "$template"; then
+            echo "::error::$template contains sequences envsubst would replace"
+            exit 1
+          fi
+          envsubst < "$template" | cmp - "$template"
+          python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$template"
+          echo "template ok"
+
+      - name: Check compose definition
+        env:
+          APP_DATA_DIR: /tmp/openflare-app-data
+        run: |
+          set -eu
+          mkdir -p "$APP_DATA_DIR/data"
+          envsubst < openflare-openflared/connector.py.template > "$APP_DATA_DIR/connector.py"
+          if grep -vE '^[[:space:]]*#' openflare-openflared/docker-compose.yml | grep -nE '(^|[[:space:]])\.\.?/'; then
+            echo "::error::docker-compose.yml must use absolute host paths"
+            exit 1
+          fi
+          # umbrelOS merges the app definition with its own app_proxy fragment,
+          # which is where app_proxy gets its image. Mirror that merge here.
+          cat > /tmp/docker-compose.app_proxy.yml <<'EOF'
+          services:
+            app_proxy:
+              image: busybox
+              ports:
+                - "${APP_PROXY_PORT}:${APP_PROXY_PORT}"
+              environment:
+                PROXY_PORT: "${APP_PROXY_PORT}"
+                APP_HOST:
+                APP_PORT:
+          EOF
+          docker compose \
+            -f /tmp/docker-compose.app_proxy.yml \
+            -f openflare-openflared/docker-compose.yml \
+            config > /tmp/compose-config.yml
+          grep -q "$APP_DATA_DIR/connector.py" /tmp/compose-config.yml
+          grep -q "openflare-openflared_connector_1" /tmp/compose-config.yml
+          echo "compose ok"

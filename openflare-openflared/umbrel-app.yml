@@ -3,9 +3,9 @@ id: openflare-openflared
 name: Openflare Connector
 tagline: Publish a local service through your Openflare edge
 icon: https://openflare.no/assets/logo-mark.svg
-category: Networking
-version: "0.6.1"
-port: 3000
+category: networking
+version: "0.6.2"
+port: 3047
 description: >-
   Connects this Umbrel to a self-hosted Openflare panel over an outbound-only
   encrypted tunnel. No inbound ports, router forwarding or Docker socket
@@ -23,8 +23,12 @@ support: https://github.com/martintondel02/openflare-umbrel/issues
 gallery:
   - https://get.openflare.no/assets/umbrel-connector.png
 releaseNotes: >-
-  Adds connector v0.6.1 with browser-based enrollment, supervised heartbeat and
-  tunnel processes, and a live status/log view.
+  Fixes the connector container crash-looping with "can't find '__main__'
+  module in '/app/connector.py'". The setup script is now rendered into the app
+  data directory and mounted from an absolute path, so installs and updates
+  both work. Also fixes graceful shutdown on stop/update, adds restart backoff
+  and log rotation, shows real enrollment errors, polls the status view, and
+  moves the app off port 3000 so it no longer collides with ThunderHub.
 dependencies: []
 path: ""
 defaultUsername: ""
