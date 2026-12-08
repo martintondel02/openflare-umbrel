@@ -1,0 +1,20 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: openflare-openflared_connector_1
+      APP_PORT: 3000
+
+  connector:
+    image: ghcr.io/martintondel02/openflared-umbrel:0.5.0
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    user: "1000:1000"
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - PORT=3000
